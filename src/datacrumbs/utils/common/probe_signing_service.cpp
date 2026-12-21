@@ -1,16 +1,28 @@
 // SPDX-License-Identifier: MIT
 // Owner: hariharandev1@llnl.gov
 
-#include <arpa/inet.h>
+// include first: probe_file.h needs the configured paths
 #include <datacrumbs/datacrumbs_utils_config.h>
+// other headers
+#include <arpa/inet.h>
 #include <datacrumbs/common/probe_file.h>
 #include <datacrumbs/utils/common/probe_signing_service.h>
-#include <munge.h>
 #include <json-c/json.h>
-#include <netdb.h>
-#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+// Local mode: the manager listens on a Unix socket and takes the caller's uid/gid from
+// SO_PEERCRED. Cluster mode: it serves every node over TCP and callers prove who they
+// are with a munge credential. The datacrumbs install decides which.
+#if defined(DATACRUMBS_PROBE_MANAGER_LOCAL) && DATACRUMBS_PROBE_MANAGER_LOCAL
+#define DATACRUMBS_UTILS_LOCAL_PROBE_MANAGER 1
+#include <sys/un.h>
+#else
+#define DATACRUMBS_UTILS_LOCAL_PROBE_MANAGER 0
+#include <munge.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#endif
 
 #include <cerrno>
 #include <cstdlib>
@@ -129,8 +141,51 @@ int tcp_port() {
   return DATACRUMBS_PROBE_MANAGER_TCP_PORT;
 }
 
-bool request_signed_probe_document(const std::string& signing_payload,
-                                   std::string* signed_document, std::string* error) {
+namespace {
+
+#if DATACRUMBS_UTILS_LOCAL_PROBE_MANAGER
+
+/// Connect to the manager's Unix socket. The request carries no credential: the
+/// manager reads the caller's uid/gid from the connection.
+int connect_to_manager(const std::string& /*signing_payload*/, std::string* credential,
+                       std::string* error) {
+  credential->clear();
+  const std::string socket_path = DATACRUMBS_PROBE_MANAGER_SOCKET_PATH;
+  sockaddr_un address{};
+  if (socket_path.size() >= sizeof(address.sun_path)) {
+    if (error != nullptr) {
+      *error = "probe manager socket path is too long: " + socket_path;
+    }
+    return -1;
+  }
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, socket_path.c_str(), socket_path.size() + 1);
+
+  const int client_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (client_fd < 0) {
+    if (error != nullptr) {
+      *error = std::string("failed to create client socket: ") + std::strerror(errno);
+    }
+    return -1;
+  }
+  if (connect(client_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    const int connect_errno = errno;
+    if (error != nullptr) {
+      *error = "failed to connect to datacrumbs_probe_manager at " + socket_path +
+               " (is datacrumbs_probe_manager running?): " + std::strerror(connect_errno);
+    }
+    close(client_fd);
+    return -1;
+  }
+  return client_fd;
+}
+
+#else
+
+/// Create a munge credential bound to @p signing_payload and connect to the
+/// manager's TCP endpoint.
+int connect_to_manager(const std::string& signing_payload, std::string* credential,
+                       std::string* error) {
   // Bind the credential to this exact payload so a credential captured inside its
   // TTL cannot be replayed against different probe content.
   const std::string payload_digest = datacrumbs::probe_file::sha256_hex(signing_payload);
@@ -138,22 +193,22 @@ bool request_signed_probe_document(const std::string& signing_payload,
     if (error != nullptr) {
       *error = "failed to digest signing payload";
     }
-    return false;
+    return -1;
   }
 
-  char* credential = nullptr;
-  const munge_err_t munge_rc = munge_encode(&credential, nullptr, payload_digest.data(),
+  char* encoded = nullptr;
+  const munge_err_t munge_rc = munge_encode(&encoded, nullptr, payload_digest.data(),
                                             static_cast<int>(payload_digest.size()));
   if (munge_rc != EMUNGE_SUCCESS) {
     if (error != nullptr) {
       *error = std::string("failed to create munge credential (is munged running?): ") +
                munge_strerror(munge_rc);
     }
-    free(credential);
-    return false;
+    free(encoded);
+    return -1;
   }
-  const std::string credential_text = credential != nullptr ? credential : "";
-  free(credential);
+  *credential = encoded != nullptr ? encoded : "";
+  free(encoded);
 
   // Resolve manager endpoint from runtime configuration.
   const std::string host = tcp_host();
@@ -163,7 +218,7 @@ bool request_signed_probe_document(const std::string& signing_payload,
     if (error != nullptr) {
       *error = "failed to create client socket";
     }
-    return false;
+    return -1;
   }
 
   // Resolve host to socket address before connect.
@@ -178,7 +233,7 @@ bool request_signed_probe_document(const std::string& signing_payload,
       *error = std::string("failed to resolve manager TCP host: ") + gai_strerror(gai_rc);
     }
     close(client_fd);
-    return false;
+    return -1;
   }
 
   sockaddr_in address{};
@@ -187,9 +242,23 @@ bool request_signed_probe_document(const std::string& signing_payload,
 
   if (connect(client_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
     if (error != nullptr) {
-      *error = "failed to connect to datacrumbs_probe_manager service";
+      *error = "failed to connect to datacrumbs_probe_manager service at " + host + ":" + port_str;
     }
     close(client_fd);
+    return -1;
+  }
+  return client_fd;
+}
+
+#endif
+
+}  // namespace
+
+bool request_signed_probe_document(const std::string& signing_payload, std::string* signed_document,
+                                   std::string* error) {
+  std::string credential;
+  const int client_fd = connect_to_manager(signing_payload, &credential, error);
+  if (client_fd < 0) {
     return false;
   }
 
@@ -201,8 +270,9 @@ bool request_signed_probe_document(const std::string& signing_payload,
   json_object_object_add(request_root, "jsonrpc", json_object_new_string(kRpcVersion));
   json_object_object_add(request_root, "id", json_object_new_string("1"));
   json_object_object_add(request_root, "method", json_object_new_string(kSignMethod));
-  json_object_object_add(request_root, "credential",
-                         json_object_new_string(credential_text.c_str()));
+  if (!credential.empty()) {
+    json_object_object_add(request_root, "credential", json_object_new_string(credential.c_str()));
+  }
   json_object_object_add(request_root, "params", params);
   const char* request_json = json_object_to_json_string_ext(request_root, JSON_C_TO_STRING_PLAIN);
   const std::string request_payload = request_json != nullptr ? request_json : "";

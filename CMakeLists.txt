@@ -100,6 +100,30 @@ if((NOT DEFINED DATACRUMBS_KERNEL_HEADERS_PATH OR "${DATACRUMBS_KERNEL_HEADERS_P
 endif()
 message(STATUS "[${UPPER_PROJECT_NAME}] Loaded datacrumbs configuration from package header exports")
 
+# Probe manager mode follows the datacrumbs install: in local mode it listens on a Unix
+# socket and identifies callers by SO_PEERCRED, so utils needs no munge. A header
+# without DATACRUMBS_PROBE_MANAGER_LOCAL predates local mode, which means cluster mode.
+set(DATACRUMBS_PROBE_MANAGER_LOCAL 0)
+if(DEFINED datacrumbs_INSTALL_INCLUDE_DIR)
+  set(_datacrumbs_public_config_header
+      "${datacrumbs_INSTALL_INCLUDE_DIR}/datacrumbs/datacrumbs_config.h")
+  if(EXISTS "${_datacrumbs_public_config_header}")
+    file(READ "${_datacrumbs_public_config_header}" _datacrumbs_public_config_contents)
+    string(REGEX MATCH
+           "#define[ \t]+DATACRUMBS_PROBE_MANAGER_LOCAL[ \t]+([0-9]+)"
+           _datacrumbs_probe_manager_local_define
+           "${_datacrumbs_public_config_contents}")
+    if(_datacrumbs_probe_manager_local_define AND NOT CMAKE_MATCH_1 STREQUAL "0")
+      set(DATACRUMBS_PROBE_MANAGER_LOCAL 1)
+    endif()
+  endif()
+endif()
+if(DATACRUMBS_PROBE_MANAGER_LOCAL)
+  message(STATUS "[${UPPER_PROJECT_NAME}] Probe manager mode: LOCAL (Unix socket, no munge)")
+else()
+  message(STATUS "[${UPPER_PROJECT_NAME}] Probe manager mode: CLUSTER (TCP with munge)")
+endif()
+
 macro(datacrumbs_set_default variable_name default_value)
   if(NOT DEFINED ${variable_name} OR "${${variable_name}}" STREQUAL "")
     set(${variable_name} "${default_value}")
@@ -374,10 +398,15 @@ set(DATACRUMBS_UTILS_PROBE_CONFIGURATOR_SRC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/datacrumbs/utils/explorer/mechanism/ksym_capture.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/datacrumbs/utils/explorer/mechanism/usdt_functions.h"
 )
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/find_munge.cmake)
+if(NOT DATACRUMBS_PROBE_MANAGER_LOCAL)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/find_munge.cmake)
+endif()
 add_executable(datacrumbs_probe_configurator ${DATACRUMBS_UTILS_PROBE_CONFIGURATOR_SRC} ${DATACRUMBS_UTILS_COMMON_SRC})
 set_target_properties(datacrumbs_probe_configurator PROPERTIES OUTPUT_NAME datacrumbs_probe_configurator_exec)
-target_link_libraries(datacrumbs_probe_configurator ${DATACRUMBS_PUBLIC_COMMON_LIBRARY} ${DEPENDENCY_LIB} yaml-cpp OpenSSL::Crypto Munge::Munge)
+target_link_libraries(datacrumbs_probe_configurator ${DATACRUMBS_PUBLIC_COMMON_LIBRARY} ${DEPENDENCY_LIB} yaml-cpp OpenSSL::Crypto)
+if(NOT DATACRUMBS_PROBE_MANAGER_LOCAL)
+  target_link_libraries(datacrumbs_probe_configurator Munge::Munge)
+endif()
 add_dependencies(datacrumbs_probe_configurator datacrumbs_client clean_all)
 install(TARGETS datacrumbs_probe_configurator RUNTIME DESTINATION "${DATACRUMBS_INSTALL_BINARYDIR}")
 

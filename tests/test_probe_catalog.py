@@ -48,11 +48,11 @@ class ProbeCatalogTests(unittest.TestCase):
         merged = _parse_defines(
             [
                 "DATACRUMBS_MPI_LIB=/usr/lib64/libmpi.so",
-                "DATACRUMBS_CUSTOM_PROBE_BPF=/tmp/custom_probe.bpf.c",
+                "DATACRUMBS_PYTHON_LIB=/usr/lib64/libpython3.so",
             ]
         )
         self.assertEqual(merged["DATACRUMBS_MPI_LIB"], "/usr/lib64/libmpi.so")
-        self.assertEqual(merged["DATACRUMBS_CUSTOM_PROBE_BPF"], "/tmp/custom_probe.bpf.c")
+        self.assertEqual(merged["DATACRUMBS_PYTHON_LIB"], "/usr/lib64/libpython3.so")
 
     def test_configure_templates_expands_template_variables(self) -> None:
         settings = {

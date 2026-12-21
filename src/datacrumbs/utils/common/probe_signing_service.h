@@ -36,8 +36,8 @@ int tcp_port();
  * @param error Optional output error message on failure.
  * @return True when the request succeeds and signed_document is set.
  */
-bool request_signed_probe_document(const std::string& signing_payload,
-                                   std::string* signed_document, std::string* error = nullptr);
+bool request_signed_probe_document(const std::string& signing_payload, std::string* signed_document,
+                                   std::string* error = nullptr);
 
 }  // namespace datacrumbs::probe_signing_service
 

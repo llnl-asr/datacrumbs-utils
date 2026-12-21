@@ -44,7 +44,6 @@
 - `bin/datacrumbs_sqlite_extract`
 - `lib/libdatacrumbs_client.so` or `lib64/libdatacrumbs_client.so`
 - `docs/configs/<template>.yaml`
-- `docs/systems/`
 
 ## Probe generation
 

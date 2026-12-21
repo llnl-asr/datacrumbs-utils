@@ -79,6 +79,10 @@ class ConfigurationManager {
   // Optional override for the exact probe file output path
   std::filesystem::path explicit_probe_file_path;
 
+  // When set, the probe configurator writes the signing payload here and stops
+  // before asking the probe manager to sign it.
+  std::filesystem::path signing_payload_out_path;
+
   // Derived configuration: path to the probe exclusion file
   std::filesystem::path probe_exclusion_file_path;
 
@@ -205,6 +209,7 @@ class ArgumentParser {
   std::optional<std::string> inclusion_path;        ///< Optional inclusion path
   std::optional<std::string> log_dir;               ///< Optional log directory
   std::optional<std::string> run_id;                ///< Optional run_id
+  std::optional<std::string> signing_payload_out;   ///< Write the signing payload and stop
   /**
    * @brief Constructor that parses command-line arguments.
    * @param argc Number of command-line arguments

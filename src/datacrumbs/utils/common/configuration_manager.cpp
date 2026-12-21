@@ -108,6 +108,95 @@ std::filesystem::path absolute_normalized_path(const std::filesystem::path& inpu
   return absolute_path.lexically_normal();
 }
 
+/**
+ * @brief Parse a `type: custom` capture probe from the host YAML.
+ *
+ * A custom probe names a plugin built into DataCrumbs and where its programs attach:
+ *
+ *   plugin: sys_io
+ *   targets:
+ *     - {program: read_entry, function: read}
+ *     - {program: read_exit, function: read, ret: true}
+ *     - {program: cufile_read_entry, function: cuFileRead, binary: "auto:libcufile.so.0"}
+ *
+ * `binary` is an absolute path or `auto:<soname>`, which the probe explorer resolves.
+ */
+std::shared_ptr<CustomCaptureProbe> parse_custom_capture_probe(const YAML::Node& probe_node) {
+  const std::string probe_name =
+      probe_node["name"] ? probe_node["name"].as<std::string>() : std::string("<unnamed>");
+  const std::string context = "Custom probe '" + probe_name + "'";
+
+  static const char* kRemovedKeys[] = {"file", "probes", "start_event_id", "process_header",
+                                       "event_type"};
+  for (const char* key : kRemovedKeys) {
+    if (probe_node[key]) {
+      throw std::invalid_argument(
+          context + " uses '" + key +
+          "', which custom probes no longer take: a custom probe names a plugin built into "
+          "datacrumbs ('plugin') and where its programs attach ('targets').");
+    }
+  }
+
+  auto custom_probe = std::make_shared<CustomCaptureProbe>();
+  const YAML::Node plugin = probe_node["plugin"];
+  if (!plugin || !plugin.IsScalar() || plugin.as<std::string>().empty()) {
+    throw std::invalid_argument(context +
+                                ": 'plugin' is required (the name of a plugin built into "
+                                "datacrumbs, as in its plugin.cmake).");
+  }
+  custom_probe->plugin = plugin.as<std::string>();
+
+  const YAML::Node targets = probe_node["targets"];
+  if (!targets || !targets.IsSequence() || targets.size() == 0) {
+    throw std::invalid_argument(context +
+                                ": 'targets' must be a non-empty list of "
+                                "{program, function[, binary][, ret]} maps.");
+  }
+  for (std::size_t index = 0; index < targets.size(); ++index) {
+    const YAML::Node target_node = targets[index];
+    const std::string target_context = context + " targets[" + std::to_string(index) + "]";
+    if (!target_node.IsMap()) {
+      throw std::invalid_argument(target_context + " must be a map.");
+    }
+    for (const auto& entry : target_node) {
+      const auto key = entry.first.as<std::string>();
+      if (key != "program" && key != "function" && key != "binary" && key != "ret") {
+        throw std::invalid_argument(target_context + " has unknown key '" + key +
+                                    "' (allowed: program, function, binary, ret).");
+      }
+    }
+    CustomProbeTarget target;
+    for (const char* key : {"program", "function"}) {
+      const YAML::Node value = target_node[key];
+      if (!value || !value.IsScalar() || value.as<std::string>().empty()) {
+        throw std::invalid_argument(target_context + ": '" + key + "' is required.");
+      }
+    }
+    target.program = target_node["program"].as<std::string>();
+    target.function = target_node["function"].as<std::string>();
+    if (target_node["binary"]) {
+      if (!target_node["binary"].IsScalar()) {
+        throw std::invalid_argument(target_context + ": 'binary' must be a string.");
+      }
+      target.binary = target_node["binary"].as<std::string>();
+      if (target.binary.empty() ||
+          (target.binary.front() != '/' && target.binary.rfind("auto:", 0) != 0)) {
+        throw std::invalid_argument(target_context +
+                                    ": 'binary' must be an absolute path or auto:<soname>.");
+      }
+    }
+    if (target_node["ret"]) {
+      try {
+        target.ret = target_node["ret"].as<bool>();
+      } catch (const YAML::Exception&) {
+        throw std::invalid_argument(target_context + ": 'ret' must be true or false.");
+      }
+    }
+    custom_probe->targets.push_back(std::move(target));
+  }
+  return custom_probe;
+}
+
 }  // namespace
 
 // Singleton template specialization for ConfigurationManager
@@ -136,7 +225,8 @@ ArgumentParser::ArgumentParser(int argc, char** argv) {
           "Usage: %s <config-file> [--run_id <id>] [--trace_log_dir <path>] "
           "[--user <user>] [--data_dir <path>] "
           "[--probe_file_path <path>] "
-          "[--inclusion_path <path>] [--log_dir <path>]",
+          "[--inclusion_path <path>] [--log_dir <path>] "
+          "[--signing_payload_out <path>]",
           argv[0]);
       exit(0);
     }
@@ -170,12 +260,17 @@ ArgumentParser::ArgumentParser(int argc, char** argv) {
     } else if (arg == "--log_dir" && i + 1 < argc) {
       log_dir = argv[++i];
       DC_LOG_DEBUG("[ArgumentParser] Log directory set to: %s", log_dir->c_str());
+    } else if (arg == "--signing_payload_out" && i + 1 < argc) {
+      signing_payload_out = argv[++i];
+      DC_LOG_DEBUG("[ArgumentParser] Signing payload output set to: %s",
+                   signing_payload_out->c_str());
     } else if (arg == "--help" || arg == "-h") {
       DC_LOG_PRINT(
           "Usage: %s <config-file> [--run_id <id>] [--trace_log_dir <path>] "
           "[--user <user>] [--data_dir "
           "<path>] [--probe_file_path <path>] "
-          "[--inclusion_path <path>] [--log_dir <path>]",
+          "[--inclusion_path <path>] [--log_dir <path>] "
+          "[--signing_payload_out <path>]",
           argv[0]);
       exit(0);
     } else {
@@ -354,21 +449,7 @@ ConfigurationManager::ConfigurationManager(int argc, char** argv, bool load_capt
                 break;
               }
               case CaptureType::CUSTOM: {
-                auto custom_probe = std::make_shared<CustomCaptureProbe>();
-                if (!probe_node["file"] || !probe_node["probes"]) {
-                  throw std::invalid_argument(
-                      "file and probes are required for CUSTOM capture type.");
-                }
-                custom_probe->bpf_file = probe_node["file"].as<std::string>();
-                custom_probe->probe_file = probe_node["probes"].as<std::string>();
-                custom_probe->start_event_id =
-                    probe_node["start_event_id"] ? probe_node["start_event_id"].as<uint64_t>() : 0;
-                custom_probe->process_header = probe_node["process_header"]
-                                                   ? probe_node["process_header"].as<std::string>()
-                                                   : "";
-                custom_probe->event_type =
-                    probe_node["event_type"] ? probe_node["event_type"].as<uint64_t>() : 1;
-                probe = custom_probe;
+                probe = parse_custom_capture_probe(probe_node);
                 break;
               }
               default:
@@ -383,6 +464,10 @@ ConfigurationManager::ConfigurationManager(int argc, char** argv, bool load_capt
             }
             convert(probe_node["probe"].as<std::string>(), probe->probe_type);
             probe->name = probe_node["name"].as<std::string>();
+            if ((type == CaptureType::CUSTOM) != (probe->probe_type == ProbeType::CUSTOM)) {
+              throw std::invalid_argument("Capture probe '" + probe->name +
+                                          "': 'probe: custom' and 'type: custom' go together.");
+            }
             if (probe_node["regex"]) {
               probe->regex = probe_node["regex"].as<std::string>();
             }
@@ -438,6 +523,9 @@ ConfigurationManager::ConfigurationManager(int argc, char** argv, bool load_capt
       this->explicit_probe_file_path = absolute_normalized_path(*parser.probe_file_path);
       DC_LOG_DEBUG("[ConfigurationManager] Probe file path overridden by argument: %s",
                    this->explicit_probe_file_path.string().c_str());
+    }
+    if (parser.signing_payload_out) {
+      this->signing_payload_out_path = absolute_normalized_path(*parser.signing_payload_out);
     }
     // Override trace log dir if provided as argument
     if (parser.trace_log_dir) {

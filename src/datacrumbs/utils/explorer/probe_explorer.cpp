@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Owner: hariharandev1@llnl.gov
 
+#include <datacrumbs/common/plugin_manifest.h>
 #include <datacrumbs/utils/common/probe_signing_service.h>
 #include <datacrumbs/utils/explorer/probe_explorer.h>
+#include <sys/utsname.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
@@ -82,6 +85,226 @@ std::string normalize_spaces(std::string value) {
   value = std::regex_replace(value, std::regex(R"(\s+\*)"), " *");
   value = std::regex_replace(value, std::regex(R"(\*\s+)"), "* ");
   return value;
+}
+
+/**
+ * @brief Token ldconfig -p prints for libraries of this machine's architecture.
+ *
+ * Empty when the architecture is not known here, in which case the first entry
+ * with the soname is taken.
+ */
+std::string ldconfig_arch_token() {
+  struct utsname machine{};
+  if (uname(&machine) != 0) return "";
+  const std::string arch = machine.machine;
+  if (arch == "x86_64") return "x86-64";
+  if (arch == "aarch64") return "AArch64";
+  if (arch == "ppc64le" || arch == "ppc64") return "64bit";
+  return "";
+}
+
+/// Output of `ldconfig -p`, read once.
+const std::string& ldconfig_cache_listing() {
+  static const std::string listing = []() {
+    std::string output;
+    for (const char* command : {"/sbin/ldconfig -p 2>/dev/null",
+                                "/usr/sbin/ldconfig -p 2>/dev/null", "ldconfig -p 2>/dev/null"}) {
+      FILE* pipe = popen(command, "r");
+      if (pipe == nullptr) continue;
+      std::array<char, 4096> buffer{};
+      while (fgets(buffer.data(), buffer.size(), pipe) != nullptr) output += buffer.data();
+      const int status = pclose(pipe);
+      if (status == 0 && !output.empty()) break;
+      output.clear();
+    }
+    return output;
+  }();
+  return listing;
+}
+
+/**
+ * @brief Find shared library @p soname the way the configurator's user sees it.
+ *
+ * Looks in the ldconfig cache first (first entry for this architecture), then in
+ * the CUDA library directories, since CUDA libraries are often not in the cache.
+ * @param searched Set to a description of where it looked.
+ * @return Absolute path, or empty when nothing matched.
+ */
+std::string find_shared_library(const std::string& soname, std::string* searched) {
+  static std::mutex cache_mutex;
+  static std::unordered_map<std::string, std::pair<std::string, std::string>> cache;
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    const auto it = cache.find(soname);
+    if (it != cache.end()) {
+      *searched = it->second.second;
+      return it->second.first;
+    }
+  }
+
+  std::string found;
+  const std::string arch_token = ldconfig_arch_token();
+  std::istringstream lines(ldconfig_cache_listing());
+  std::string line;
+  // Entries read "\tlibc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6".
+  while (found.empty() && std::getline(lines, line)) {
+    const std::string trimmed = trim_copy(line);
+    if (trimmed.compare(0, soname.size() + 1, soname + " ") != 0) continue;
+    const auto open_paren = trimmed.find('(');
+    const auto close_paren = trimmed.find(')', open_paren);
+    const auto arrow = trimmed.find("=> ");
+    if (open_paren == std::string::npos || close_paren == std::string::npos ||
+        arrow == std::string::npos) {
+      continue;
+    }
+    const std::string flags = trimmed.substr(open_paren + 1, close_paren - open_paren - 1);
+    if (!arch_token.empty() && flags.find(arch_token) == std::string::npos) continue;
+    const std::string path = trim_copy(trimmed.substr(arrow + 3));
+    if (!path.empty() && path.front() == '/' && std::filesystem::exists(path)) found = path;
+  }
+
+  std::vector<std::filesystem::path> directories;
+  for (const char* variable : {"CUDA_HOME", "CUDA_PATH"}) {
+    const char* value = std::getenv(variable);
+    if (value == nullptr || value[0] == '\0') continue;
+    directories.emplace_back(std::filesystem::path(value) / "lib64");
+    directories.emplace_back(std::filesystem::path(value) / "lib");
+  }
+  directories.emplace_back("/usr/local/cuda/lib64");
+  std::string where = "the ldconfig cache";
+  for (const auto& directory : directories) where += ", " + directory.string();
+  where += ", /usr/local/cuda/targets/*/lib";
+
+  std::error_code ec;
+  const std::filesystem::path cuda_targets("/usr/local/cuda/targets");
+  if (std::filesystem::is_directory(cuda_targets, ec)) {
+    std::vector<std::filesystem::path> target_libs;
+    for (const auto& entry : std::filesystem::directory_iterator(cuda_targets, ec)) {
+      target_libs.push_back(entry.path() / "lib");
+    }
+    std::sort(target_libs.begin(), target_libs.end());
+    directories.insert(directories.end(), target_libs.begin(), target_libs.end());
+  }
+  for (const auto& directory : directories) {
+    if (!found.empty()) break;
+    const auto candidate = directory / soname;
+    if (std::filesystem::is_regular_file(candidate, ec)) found = candidate.string();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cache[soname] = {found, where};
+  }
+  *searched = where;
+  return found;
+}
+
+/**
+ * @brief Replace `auto:<soname>` binaries of custom probe targets with absolute paths.
+ *
+ * A library missing on this host does not fail the configuration: other nodes may
+ * have it, and the runtime records targets it cannot attach. The targets of a
+ * function whose library is not found are dropped with a warning instead.
+ */
+std::vector<datacrumbs::CustomProbeTarget> resolve_custom_targets(
+    const std::string& probe_name, const std::vector<datacrumbs::CustomProbeTarget>& targets) {
+  std::vector<datacrumbs::CustomProbeTarget> resolved;
+  resolved.reserve(targets.size());
+  std::set<std::string> dropped_functions;
+  for (auto target : targets) {
+    if (target.binary.rfind("auto:", 0) == 0) {
+      const std::string soname = target.binary.substr(5);
+      std::string searched;
+      const std::string path = find_shared_library(soname, &searched);
+      if (path.empty()) {
+        if (dropped_functions.insert(target.function).second) {
+          DC_LOG_WARN(
+              "[ProbeExplorer] Custom probe '%s': library %s not found (looked in %s); dropping "
+              "the targets of function '%s'",
+              probe_name.c_str(), soname.c_str(), searched.c_str(), target.function.c_str());
+        }
+        continue;
+      }
+      DC_LOG_INFO("[ProbeExplorer] Custom probe '%s': auto:%s resolved to %s", probe_name.c_str(),
+                  soname.c_str(), path.c_str());
+      target.binary = path;
+    }
+    resolved.push_back(std::move(target));
+  }
+  resolved.erase(std::remove_if(resolved.begin(), resolved.end(),
+                                [&](const datacrumbs::CustomProbeTarget& target) {
+                                  return dropped_functions.count(target.function) != 0;
+                                }),
+                 resolved.end());
+  return resolved;
+}
+
+/// Distinct target functions of @p targets, in declaration order.
+std::vector<std::string> custom_target_functions(
+    const std::vector<datacrumbs::CustomProbeTarget>& targets) {
+  std::vector<std::string> functions;
+  std::unordered_set<std::string> seen;
+  for (const auto& target : targets) {
+    if (seen.insert(target.function).second) functions.push_back(target.function);
+  }
+  return functions;
+}
+
+/**
+ * @brief Check a custom probe against the installed plugin manifest, as the signer will.
+ *
+ * Catches a misspelt plugin or program, or a binary on the wrong kind of program,
+ * here instead of in the probe manager's reply.
+ * @param errors Messages in the signer's wording, one per problem.
+ */
+bool check_custom_probe_against_manifest(const datacrumbs::CustomProbe& probe,
+                                         std::vector<std::string>* errors) {
+  static std::once_flag manifest_once;
+  static std::map<std::string, datacrumbs::PluginManifestEntry> manifest;
+  static std::string manifest_error;
+  std::call_once(manifest_once, []() {
+    manifest = datacrumbs::load_plugin_manifest(DATACRUMBS_PLUGIN_MANIFEST, &manifest_error);
+  });
+  const std::string context = "custom probe '" + probe.name + "'";
+  if (!manifest_error.empty()) {
+    errors->push_back(context + ": " + manifest_error);
+    return false;
+  }
+  const auto plugin_it = manifest.find(probe.plugin);
+  if (plugin_it == manifest.end()) {
+    errors->push_back(context + ".plugin '" + probe.plugin + "' is not built into this datacrumbs");
+    return false;
+  }
+  bool ok = true;
+  for (std::size_t index = 0; index < probe.targets.size(); ++index) {
+    const auto& target = probe.targets[index];
+    const std::string target_context = context + ".targets[" + std::to_string(index) + "]";
+    const auto program_it = plugin_it->second.programs.find(target.program);
+    if (program_it == plugin_it->second.programs.end()) {
+      errors->push_back(target_context + ".program '" + target.program +
+                        "' is not a program of plugin '" + probe.plugin + "'");
+      ok = false;
+      continue;
+    }
+    bool section_is_return = false;
+    const auto kind = datacrumbs::custom_attach_kind(program_it->second, &section_is_return);
+    if (!kind.has_value()) {
+      errors->push_back(target_context + ".program '" + target.program + "' has section '" +
+                        program_it->second + "', which cannot be attached at run time");
+      ok = false;
+    } else if (*kind == datacrumbs::CustomAttachKind::UPROBE) {
+      if (target.binary.empty() || target.binary.front() != '/') {
+        errors->push_back(target_context + ".binary must be an absolute path for uprobe program '" +
+                          target.program + "'");
+        ok = false;
+      }
+    } else if (!target.binary.empty()) {
+      errors->push_back(target_context + ".binary is only allowed for uprobe programs ('" +
+                        target.program + "' has section '" + program_it->second + "')");
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 std::string base_function_name(const std::string& function_name) {
@@ -756,15 +979,13 @@ json_object* capture_probe_to_json(const std::shared_ptr<datacrumbs::CaptureProb
     }
     case datacrumbs::CaptureType::CUSTOM: {
       auto custom_probe = std::static_pointer_cast<datacrumbs::CustomCaptureProbe>(capture_probe);
-      json_object_object_add(config, "file",
-                             json_object_new_string(custom_probe->bpf_file.c_str()));
-      json_object_object_add(config, "probes",
-                             json_object_new_string(custom_probe->probe_file.c_str()));
-      json_object_object_add(config, "start_event_id",
-                             json_object_new_int64(custom_probe->start_event_id));
-      json_object_object_add(config, "process_header",
-                             json_object_new_string(custom_probe->process_header.c_str()));
-      json_object_object_add(config, "event_type", json_object_new_int64(custom_probe->event_type));
+      json_object_object_add(config, "plugin",
+                             json_object_new_string(custom_probe->plugin.c_str()));
+      json_object* targets = json_object_new_array();
+      for (const auto& target : custom_probe->targets) {
+        json_object_array_add(targets, target.toJson());
+      }
+      json_object_object_add(config, "targets", targets);
       break;
     }
     case datacrumbs::CaptureType::KSYM:
@@ -1150,61 +1371,26 @@ std::vector<std::shared_ptr<Probe>> ProbeExplorer::extractProbes() {
             }
           }
           break;
-        case CaptureType::CUSTOM:
+        case CaptureType::CUSTOM: {
           DC_LOG_INFO("Extracting custom probes...");
-          if (auto customProbe = std::static_pointer_cast<CustomCaptureProbe>(capture_probe)) {
-            if (!std::filesystem::exists(customProbe->bpf_file)) {
-              DC_LOG_ERROR("Custom BPF file does not exist: %s", customProbe->bpf_file.c_str());
-              result.invalid = true;
-              return result;
+          auto customProbe = std::static_pointer_cast<CustomCaptureProbe>(capture_probe);
+          auto custom_probe = std::dynamic_pointer_cast<CustomProbe>(probe);
+          if (!customProbe || !custom_probe) break;
+          custom_probe->plugin = customProbe->plugin;
+          custom_probe->targets = resolve_custom_targets(capture_probe->name, customProbe->targets);
+          custom_probe->name = capture_probe->name;
+          std::vector<std::string> errors;
+          if (!check_custom_probe_against_manifest(*custom_probe, &errors)) {
+            for (const auto& error : errors) {
+              DC_LOG_ERROR("[ProbeExplorer] %s", error.c_str());
             }
-            if (!std::filesystem::exists(customProbe->probe_file)) {
-              DC_LOG_ERROR("Custom probe file does not exist: %s", customProbe->probe_file.c_str());
-              result.invalid = true;
-              return result;
-            }
-            if (!std::filesystem::exists(customProbe->process_header)) {
-              DC_LOG_ERROR("Custom process header file does not exist: %s",
-                           customProbe->process_header.c_str());
-              result.invalid = true;
-              return result;
-            }
-            std::ifstream probe_ifs(customProbe->probe_file);
-            if (!probe_ifs.is_open()) {
-              DC_LOG_ERROR("Failed to open custom probe file: %s", customProbe->probe_file.c_str());
-              result.invalid = true;
-              return result;
-            }
-            std::string probe_content((std::istreambuf_iterator<char>(probe_ifs)),
-                                      std::istreambuf_iterator<char>());
-            json_object* probe_jobj = json_tokener_parse(probe_content.c_str());
-            if (probe_jobj && json_object_get_type(probe_jobj) == json_type_array) {
-              int arr_len = json_object_array_length(probe_jobj);
-              for (int i = 0; i < arr_len; ++i) {
-                json_object* entry = json_object_array_get_idx(probe_jobj, i);
-                if (!entry) continue;
-                json_object* funcs_obj = nullptr;
-                if (json_object_object_get_ex(entry, "functions", &funcs_obj) &&
-                    json_object_get_type(funcs_obj) == json_type_array) {
-                  int func_len = json_object_array_length(funcs_obj);
-                  for (int j = 0; j < func_len; ++j) {
-                    json_object* func_obj = json_object_array_get_idx(funcs_obj, j);
-                    if (func_obj && json_object_get_type(func_obj) == json_type_string) {
-                      result.function_names.push_back(json_object_get_string(func_obj));
-                    }
-                  }
-                }
-              }
-            }
-            if (probe_jobj) json_object_put(probe_jobj);
-            if (auto custom_probe = std::dynamic_pointer_cast<CustomProbe>(probe)) {
-              custom_probe->bpf_path = customProbe->bpf_file;
-              custom_probe->start_event_id = customProbe->start_event_id;
-              custom_probe->process_header = customProbe->process_header;
-              custom_probe->event_type = customProbe->event_type;
-            }
+            result.invalid = true;
+            return result;
           }
+          // One event per distinct function: entry and exit targets share it.
+          result.function_names = custom_target_functions(custom_probe->targets);
           break;
+        }
         default:
           DC_LOG_WARN("Unknown capture type encountered!");
           break;
@@ -1273,10 +1459,8 @@ std::vector<std::shared_ptr<Probe>> ProbeExplorer::extractProbes() {
           case ProbeType::CUSTOM:
             if (auto existingCustomProbe = std::dynamic_pointer_cast<CustomProbe>(existingProbe)) {
               if (auto customProbe = std::dynamic_pointer_cast<CustomProbe>(probe)) {
-                customProbe->bpf_path = existingCustomProbe->bpf_path;
-                customProbe->start_event_id = existingCustomProbe->start_event_id;
-                customProbe->process_header = existingCustomProbe->process_header;
-                customProbe->event_type = existingCustomProbe->event_type;
+                customProbe->plugin = existingCustomProbe->plugin;
+                customProbe->targets = existingCustomProbe->targets;
               }
             }
             break;
@@ -1478,11 +1662,16 @@ std::vector<std::shared_ptr<Probe>> ProbeExplorer::extractProbes() {
       }
       case CaptureType::CUSTOM: {
         DC_LOG_INFO("Deduplicating custom probes...");
+        auto custom_probe = std::dynamic_pointer_cast<CustomProbe>(probe);
+        if (!custom_probe) break;
         std::vector<std::string> validFunctionNames;
         for (const auto& name : functionNames) {
           DC_LOG_DEBUG("[ProbeExplorer] Function name '%s' from %s.", name.c_str(),
                        capture_probe->name.c_str());
-          auto combined_name = name;
+          // A custom function is where a plugin's programs attach, so it only
+          // duplicates the same function of the same plugin; a syscall or kprobe
+          // category may probe the same symbol with its own programs.
+          auto combined_name = "custom:" + custom_probe->plugin + ":" + name;
           // Check and insert into global set to avoid duplicates
           if (!global_function_names.insert(combined_name).second) {
             DC_LOG_WARN(
@@ -1495,6 +1684,20 @@ std::vector<std::shared_ptr<Probe>> ProbeExplorer::extractProbes() {
           validFunctionNames.push_back(name);
         }
         functionNames = std::move(validFunctionNames);
+        // The signer requires every target's function to be declared, so targets of
+        // functions dropped by regex, exclusion or deduplication go too.
+        const std::unordered_set<std::string> kept(functionNames.begin(), functionNames.end());
+        auto& targets = custom_probe->targets;
+        targets.erase(std::remove_if(targets.begin(), targets.end(),
+                                     [&](const CustomProbeTarget& target) {
+                                       return kept.count(target.function) == 0;
+                                     }),
+                      targets.end());
+        if (functionNames.empty()) {
+          DC_LOG_WARN("[ProbeExplorer] Custom probe '%s' has no functions left; dropping it",
+                      capture_probe->name.c_str());
+          return;
+        }
         break;
       }
       default:
@@ -1753,27 +1956,9 @@ std::unordered_map<std::string, std::shared_ptr<Probe>> ProbeExplorer::loadExist
                 break;
               case ProbeType::CUSTOM:
                 if (auto customProbe = std::dynamic_pointer_cast<CustomProbe>(probe)) {
-                  json_object* bpf_path_obj = nullptr;
-                  json_object* start_event_id_obj = nullptr;
-                  json_object* process_header_obj = nullptr;
-                  json_object* event_type_obj = nullptr;
-
-                  if (json_object_object_get_ex(probe_obj, "bpf_path", &bpf_path_obj) &&
-                      json_object_get_type(bpf_path_obj) == json_type_string) {
-                    customProbe->bpf_path = json_object_get_string(bpf_path_obj);
-                  }
-                  if (json_object_object_get_ex(probe_obj, "start_event_id", &start_event_id_obj) &&
-                      json_object_get_type(start_event_id_obj) == json_type_int) {
-                    customProbe->start_event_id = json_object_get_int(start_event_id_obj);
-                  }
-                  if (json_object_object_get_ex(probe_obj, "process_header", &process_header_obj) &&
-                      json_object_get_type(process_header_obj) == json_type_string) {
-                    customProbe->process_header = json_object_get_string(process_header_obj);
-                  }
-                  if (json_object_object_get_ex(probe_obj, "event_type", &event_type_obj) &&
-                      json_object_get_type(event_type_obj) == json_type_int) {
-                    customProbe->event_type = json_object_get_int(event_type_obj);
-                  }
+                  const CustomProbe loaded = CustomProbe::fromJson(probe_obj);
+                  customProbe->plugin = loaded.plugin;
+                  customProbe->targets = loaded.targets;
                 }
                 break;
               case ProbeType::SYSCALLS:
@@ -1901,6 +2086,22 @@ std::vector<std::shared_ptr<Probe>> ProbeExplorer::writeProbesToJson() {
   // from the munge credential on the request and injects it into the summary
   // before signing, so it cannot be chosen by this process.
   const std::string signing_payload = probe_signing_payload(summary, jarray);
+  if (!configManager_->signing_payload_out_path.empty()) {
+    // Dry run: show what would be signed without asking the probe manager.
+    const auto& payload_path = configManager_->signing_payload_out_path;
+    std::ofstream payload_out(payload_path, std::ios::binary | std::ios::trunc);
+    payload_out << signing_payload;
+    payload_out.close();
+    if (!payload_out) {
+      DC_LOG_ERROR("Failed to write signing payload: %s", payload_path.string().c_str());
+      has_invalid_probes_ = true;
+    } else {
+      DC_LOG_INFO("Signing payload written to %s; not signed", payload_path.string().c_str());
+    }
+    json_object_put(root);
+    json_object_put(jarray);
+    return probes;
+  }
   std::string signed_document;
   std::string signing_error;
   DC_LOG_INFO("Requesting probe signature for %s",

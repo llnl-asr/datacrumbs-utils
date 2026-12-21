@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Owner: hariharandev1@llnl.gov
 
-#include <arpa/inet.h>
+// include first: probe_file.h needs the configured paths
 #include <datacrumbs/datacrumbs_utils_config.h>
+// other headers
+#include <arpa/inet.h>
 #include <datacrumbs/common/probe_file.h>
 #include <datacrumbs/utils/common/probe_signing_service.h>
-#include <munge.h>
 #include <json-c/json.h>
+#include <munge.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -129,8 +131,8 @@ int tcp_port() {
   return DATACRUMBS_PROBE_MANAGER_TCP_PORT;
 }
 
-bool request_signed_probe_document(const std::string& signing_payload,
-                                   std::string* signed_document, std::string* error) {
+bool request_signed_probe_document(const std::string& signing_payload, std::string* signed_document,
+                                   std::string* error) {
   // Bind the credential to this exact payload so a credential captured inside its
   // TTL cannot be replayed against different probe content.
   const std::string payload_digest = datacrumbs::probe_file::sha256_hex(signing_payload);

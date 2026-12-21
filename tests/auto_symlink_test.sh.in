@@ -1,0 +1,63 @@
+#!/bin/sh
+# A custom probe binary must reach the signing payload as the real file, not a symlink:
+# the probe manager opens target binaries with O_NOFOLLOW. Covers an `auto:` soname that
+# is a symlink (found through $CUDA_HOME/lib64) and an explicit path that is one.
+
+set -eu
+
+configurator="@DATACRUMBS_INSTALL_BINARYDIR@/datacrumbs_probe_configurator"
+config_header="@datacrumbs_INSTALL_INCLUDE_DIR@/datacrumbs/datacrumbs_config.h"
+tmp_dir="@CMAKE_CURRENT_BINARY_DIR@/tests/auto-symlink"
+
+if [ ! -x "${configurator}" ]; then
+	echo "Skipping auto symlink test: installed configurator not found at ${configurator}"
+	exit 77
+fi
+manifest="$(sed -n 's/^#define[ \t]*DATACRUMBS_PLUGIN_MANIFEST[ \t]*"\(.*\)"$/\1/p' "${config_header}")"
+if [ -z "${manifest}" ] || [ ! -f "${manifest}" ]; then
+	echo "Skipping auto symlink test: no plugin manifest named in ${config_header}"
+	exit 77
+fi
+# First uprobe program in the manifest, as "plugin program".
+uprobe="$(awk -F'"' '/"name":/ { name = $4 } /"type":/ { plugin = name }
+	/"section":"uprobe"/ { print plugin, name; exit }' "${manifest}")"
+if [ -z "${uprobe}" ]; then
+	echo "Skipping auto symlink test: no plugin in ${manifest} has a uprobe program"
+	exit 77
+fi
+plugin="${uprobe% *}"
+program="${uprobe#* }"
+
+rm -rf "${tmp_dir}"
+lib_dir="${tmp_dir}/cuda/lib64"
+mkdir -p "${lib_dir}"
+: >"${lib_dir}/libdcstub.so.1.0"
+ln -s libdcstub.so.1.0 "${lib_dir}/libdcstub.so.1"
+cat >"${tmp_dir}/host.yaml" <<EOF
+capture_probes:
+  - name: dcstub
+    probe: custom
+    type: custom
+    plugin: ${plugin}
+    targets:
+      - {program: ${program}, function: dcstub_auto, binary: "auto:libdcstub.so.1"}
+      - {program: ${program}, function: dcstub_explicit, binary: "${lib_dir}/libdcstub.so.1"}
+EOF
+
+cd "${tmp_dir}"
+if ! CUDA_HOME="${tmp_dir}/cuda" DATACRUMBS_SIGNING_PAYLOAD_OUT="${tmp_dir}/payload.json" \
+	"${configurator}" "${tmp_dir}/host.yaml" "${tmp_dir}/probes.json.gz" >"${tmp_dir}/out.log" 2>&1; then
+	cat "${tmp_dir}/out.log"
+	echo "auto symlink test failed: the configurator exited nonzero"
+	exit 1
+fi
+
+# json-c writes "/" as "\/", so match the file names only.
+real_count="$(grep -o 'libdcstub\.so\.1\.0"' "${tmp_dir}/payload.json" | wc -l)"
+link_count="$(grep -o 'libdcstub\.so\.1"' "${tmp_dir}/payload.json" | wc -l)"
+if [ "${real_count}" -ne 2 ] || [ "${link_count}" -ne 0 ]; then
+	cat "${tmp_dir}/out.log" "${tmp_dir}/payload.json"
+	echo "auto symlink test failed: expected both binaries as libdcstub.so.1.0, got ${real_count} real and ${link_count} symlink"
+	exit 1
+fi
+rm -rf "${tmp_dir}"

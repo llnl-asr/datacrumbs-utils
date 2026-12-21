@@ -40,6 +40,11 @@ cmd=(
 	"--user" "${DATACRUMBS_USER}"
 )
 
+# Dry run of signing: write the payload the probe manager would sign and stop.
+if [[ -n "${DATACRUMBS_SIGNING_PAYLOAD_OUT:-}" ]]; then
+	cmd+=("--signing_payload_out" "${DATACRUMBS_SIGNING_PAYLOAD_OUT}")
+fi
+
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
 	printf "[DRY RUN]"
 	printf " %q" "${cmd[@]}"

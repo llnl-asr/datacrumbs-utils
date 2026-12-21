@@ -80,7 +80,8 @@ class ProbeExplorer {
   std::unordered_map<std::string, std::shared_ptr<Probe>> loadExistingProbes();
 
   /**
-   * @brief Indicates whether extraction/validation encountered invalid probe candidates.
+   * @brief Set when extraction/validation found invalid probes, or the probe file could not be
+   *        signed or written; the configurator then exits 1.
    */
   bool has_invalid_probes_ = false;
 

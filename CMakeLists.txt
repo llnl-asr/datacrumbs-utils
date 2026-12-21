@@ -100,6 +100,30 @@ if((NOT DEFINED DATACRUMBS_KERNEL_HEADERS_PATH OR "${DATACRUMBS_KERNEL_HEADERS_P
 endif()
 message(STATUS "[${UPPER_PROJECT_NAME}] Loaded datacrumbs configuration from package header exports")
 
+# Probe manager mode follows the datacrumbs install: in local mode it listens on a Unix
+# socket and identifies callers by SO_PEERCRED, so utils needs no munge. A header
+# without DATACRUMBS_PROBE_MANAGER_LOCAL predates local mode, which means cluster mode.
+set(DATACRUMBS_PROBE_MANAGER_LOCAL 0)
+if(DEFINED datacrumbs_INSTALL_INCLUDE_DIR)
+  set(_datacrumbs_public_config_header
+      "${datacrumbs_INSTALL_INCLUDE_DIR}/datacrumbs/datacrumbs_config.h")
+  if(EXISTS "${_datacrumbs_public_config_header}")
+    file(READ "${_datacrumbs_public_config_header}" _datacrumbs_public_config_contents)
+    string(REGEX MATCH
+           "#define[ \t]+DATACRUMBS_PROBE_MANAGER_LOCAL[ \t]+([0-9]+)"
+           _datacrumbs_probe_manager_local_define
+           "${_datacrumbs_public_config_contents}")
+    if(_datacrumbs_probe_manager_local_define AND NOT CMAKE_MATCH_1 STREQUAL "0")
+      set(DATACRUMBS_PROBE_MANAGER_LOCAL 1)
+    endif()
+  endif()
+endif()
+if(DATACRUMBS_PROBE_MANAGER_LOCAL)
+  message(STATUS "[${UPPER_PROJECT_NAME}] Probe manager mode: LOCAL (Unix socket, no munge)")
+else()
+  message(STATUS "[${UPPER_PROJECT_NAME}] Probe manager mode: CLUSTER (TCP with munge)")
+endif()
+
 macro(datacrumbs_set_default variable_name default_value)
   if(NOT DEFINED ${variable_name} OR "${${variable_name}}" STREQUAL "")
     set(${variable_name} "${default_value}")
@@ -259,6 +283,7 @@ set(DATACRUMBS_UTILS_INSTALL_CONFIGURE_TEMPLATE_SCRIPT "${CMAKE_BINARY_DIR}/data
 set(DATACRUMBS_UTILS_BUILD_PYTHON_DIR "${CMAKE_LIBEXEC_OUTPUT_DIRECTORY}/python")
 set(DATACRUMBS_UTILS_STAGED_INSTALL_PYTHON_DIR "${CMAKE_BINARY_DIR}/python-install")
 set(DATACRUMBS_UTILS_DD_PRELOAD_TEST_SCRIPT "${CMAKE_BINARY_DIR}/dd_preload_test.sh")
+set(DATACRUMBS_UTILS_AUTO_SYMLINK_TEST_SCRIPT "${CMAKE_BINARY_DIR}/auto_symlink_test.sh")
 set(DATACRUMBS_UTILS_BUILD_CLIENT_SO "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libdatacrumbs_client.so")
 
 file(MAKE_DIRECTORY "${DATACRUMBS_UTILS_BUILD_DATA_DIR}")
@@ -374,10 +399,15 @@ set(DATACRUMBS_UTILS_PROBE_CONFIGURATOR_SRC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/datacrumbs/utils/explorer/mechanism/ksym_capture.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/datacrumbs/utils/explorer/mechanism/usdt_functions.h"
 )
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/find_munge.cmake)
+if(NOT DATACRUMBS_PROBE_MANAGER_LOCAL)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/find_munge.cmake)
+endif()
 add_executable(datacrumbs_probe_configurator ${DATACRUMBS_UTILS_PROBE_CONFIGURATOR_SRC} ${DATACRUMBS_UTILS_COMMON_SRC})
 set_target_properties(datacrumbs_probe_configurator PROPERTIES OUTPUT_NAME datacrumbs_probe_configurator_exec)
-target_link_libraries(datacrumbs_probe_configurator ${DATACRUMBS_PUBLIC_COMMON_LIBRARY} ${DEPENDENCY_LIB} yaml-cpp OpenSSL::Crypto Munge::Munge)
+target_link_libraries(datacrumbs_probe_configurator ${DATACRUMBS_PUBLIC_COMMON_LIBRARY} ${DEPENDENCY_LIB} yaml-cpp OpenSSL::Crypto)
+if(NOT DATACRUMBS_PROBE_MANAGER_LOCAL)
+  target_link_libraries(datacrumbs_probe_configurator Munge::Munge)
+endif()
 add_dependencies(datacrumbs_probe_configurator datacrumbs_client clean_all)
 install(TARGETS datacrumbs_probe_configurator RUNTIME DESTINATION "${DATACRUMBS_INSTALL_BINARYDIR}")
 
@@ -603,6 +633,11 @@ configure_file(
   "${DATACRUMBS_UTILS_DD_PRELOAD_TEST_SCRIPT}"
   @ONLY
 )
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/auto_symlink_test.sh.in"
+  "${DATACRUMBS_UTILS_AUTO_SYMLINK_TEST_SCRIPT}"
+  @ONLY
+)
 file(CHMOD "${DATACRUMBS_UTILS_BUILD_ARGS_SCRIPT}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(CHMOD "${DATACRUMBS_UTILS_BUILD_LOGGING_SCRIPT}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(CHMOD "${DATACRUMBS_UTILS_BUILD_TRACK_SCRIPT}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
@@ -641,6 +676,7 @@ file(CHMOD "${DATACRUMBS_UTILS_INSTALL_CLUSTER_SETUP_SCRIPT}" PERMISSIONS OWNER_
 file(CHMOD "${DATACRUMBS_UTILS_INSTALL_SQLITE_EXTRACT_SCRIPT}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(CHMOD "${DATACRUMBS_UTILS_INSTALL_CONFIGURE_TEMPLATE_SCRIPT}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(CHMOD "${DATACRUMBS_UTILS_DD_PRELOAD_TEST_SCRIPT}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+file(CHMOD "${DATACRUMBS_UTILS_AUTO_SYMLINK_TEST_SCRIPT}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 
 install(PROGRAMS "${DATACRUMBS_UTILS_INSTALL_ARGS_SCRIPT}" DESTINATION "${DATACRUMBS_INSTALL_BINARYDIR}"
         RENAME "datacrumbs_args")
@@ -691,6 +727,11 @@ if(BUILD_TESTING)
     COMMAND "${DATACRUMBS_UTILS_DD_PRELOAD_TEST_SCRIPT}"
   )
   set_tests_properties(datacrumbs_utils_dd_preload PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(
+    NAME datacrumbs_utils_auto_symlink
+    COMMAND "${DATACRUMBS_UTILS_AUTO_SYMLINK_TEST_SCRIPT}"
+  )
+  set_tests_properties(datacrumbs_utils_auto_symlink PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/CMakeLists.txt")
